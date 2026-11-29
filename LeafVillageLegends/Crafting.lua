@@ -2197,8 +2197,8 @@ AtlasLoot_Data["AtlasLootCrafting"] = {
 	-- Manually transcribed from the Atlas-CFM addon (CFMLoot/Data/Tables/Crafting.lua)
 	-- for professions this addon's own crafting DB never covered: Jewelcrafting has no
 	-- spellId data (custom OctoWoW/Turtle-WoW profession), Survival/Gardening likewise --
-	-- so these entries carry itemId only. ClassicAPI's known-recipe detection is spellId-
-	-- based, so 'Known by' auto-detection will not populate for these; browsing still works.
+	-- so these entries carry itemId only. 'Known by' auto-detection also records each
+	-- known recipe's item ID (GetTradeSkillItemLink), so these still match.
 
 	Jewelcrafting1 = {
 		{ 1, "29728", "29728", "=q1=Rough Gritted Paper", "=ds=#sr# 1"};

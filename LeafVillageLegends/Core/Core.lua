@@ -5,7 +5,7 @@ AtlasLoot_Data = AtlasLoot_Data or {}
 LeafVE = LeafVE or {}
 LeafVE.name = "LeafVillageLegends"
 LeafVE.prefix = "LeafVE"
-LeafVE.version = "19.3.2"
+LeafVE.version = "19.3.3"
 LeafVE.allianceEnabled = false
 LeafVE.isAllianceStandalone = false
 LeafVE.guildBankOwner = "Methllyy"
@@ -15284,7 +15284,7 @@ LeafVE.perf.quietDropCmd = {
   SHOUTSYNC = true, SHDIG = true, ACHSYNC = true,
   GTALSYNC = true, GTAL2 = true, TALREQ = true, TALREQ2 = true,
   GEARREQ = true, GEAR = true, GICONS = true, GENCH = true, GSTATS = true, GSPEC = true,
-  WORKORDERSYNC = true, WRECAPREQ = true, PROFREQ = true, RECIPELINK = true,
+  WORKORDERSYNC = true, WRECAPREQ = true, PROFREQ = true, RECIPES2 = true,
 }
 -- Whole-message requests ignored while quiet (someone else will answer).
 LeafVE.perf.quietDropMsg = {
@@ -16005,8 +16005,14 @@ function LeafVE:OnAddonMessage(prefix, message, channel, sender)
     return
   end
 
+  if msgCmd == "RECIPES2" then
+    self:HandleIncomingRecipeRows(string.sub(message, 10), sender)
+    return
+  end
+
   if msgCmd == "RECIPELINK" then
-    self:HandleIncomingRecipeLink(string.sub(message, 12), sender)
+    -- Pre-19.3.3 bitfield protocol; undecodable without the decoder ClassicAPI
+    -- never shipped. Ignore.
     return
   end
 
@@ -27268,61 +27274,61 @@ end
 -- ============================================================================
 -- Recipe Browser: a guild-wide "who can make this recipe" index, independent
 -- of Banner Duties / Work Orders (it only shares the static recipe catalog
--- above as a read-only data source). Knowledge is captured automatically via
--- ClassicAPI's C_TradeSkillUI trade-skill link backport -- when a player
--- opens their own profession window, the resulting link (their known-recipe
--- bitfield for that skill line) is broadcast guild-wide; every other client
--- decodes it locally. See https://github.com/brues-code/ClassicAPI.
+-- above as a read-only data source). Knowledge is captured automatically:
+-- when a player opens their own profession window, every recipe row is read
+-- (spell ID via ClassicAPI's GetTradeSkillRecipeLink / the Craft window's
+-- enchant links, item ID via GetTradeSkillItemLink) and the list is broadcast
+-- guild-wide as RECIPES2 chunks. See https://github.com/brues-code/ClassicAPI.
+--
+-- v19.3.3: ClassicAPI never shipped the C_TradeSkillUI table or a bitfield
+-- decoder (GetTradeSkillListRecipes) that the old RECIPELINK protocol relied
+-- on, so detection was always off. Old bitfield entries are dropped on sight.
+--
+-- Stored per profession: entry.rows = { ["<spellId>.<itemId>"] = true, ... }
+-- (either side may be empty). Each row yields "s<spellId>" and/or
+-- "i<itemId>" tokens, the same shapes GetWorkOrderCrafterRecipeToken uses,
+-- so item-only catalog entries (Jewelcrafting, Survival) match too.
 -- ============================================================================
 
 function LeafVE:HasRecipeLinkAPI()
-  return type(C_TradeSkillUI) == "table"
-    and type(C_TradeSkillUI.GetTradeSkillListLink) == "function"
-    and type(C_TradeSkillUI.GetTradeSkillListRecipes) == "function"
+  return type(GetTradeSkillRecipeLink) == "function"
 end
 
--- Parses a `|Htrade:<skillLineID>:<cur>:<max>:<linkerName>:<bits>|h[<Profession>]|h|r`
--- link (ClassicAPI's backport of the 2.x+ trade-skill link) into its fields.
-function LeafVE:ParseTradeSkillLink(link)
-  if type(link) ~= "string" then return nil end
-  local skillLineID, cur, max, linkerName, bits, profName =
-    string.match(link, "Htrade:(%d+):(%d+):(%d+):([^:]+):([^|]+)|h%[(.-)%]")
-  skillLineID = tonumber(skillLineID)
-  if not skillLineID or not bits or bits == "" then
-    return nil
-  end
-  return {
-    skillLineID = skillLineID,
-    cur = tonumber(cur) or 0,
-    max = tonumber(max) or 0,
-    linkerName = ShortName(linkerName),
-    bits = bits,
-    profession = CanonicalWorkOrderProfession(profName) or Trim(tostring(profName or "")),
-  }
+local function RecipeRowKey(spellId, itemId)
+  spellId = tonumber(spellId)
+  itemId = tonumber(itemId)
+  if not spellId and not itemId then return nil end
+  return (spellId and tostring(spellId) or "") .. "." .. (itemId and tostring(itemId) or "")
 end
 
--- Decodes a stored (skillLineID, bits) pair into the "s<spellId>" tokens the
--- player is known to have -- same token shape GetWorkOrderCrafterRecipeToken
--- uses, so decoded results resolve through the shared recipe catalog for free.
-function LeafVE:GetKnownRecipeTokensForLink(skillLineID, bits)
+local function RecipeRowTokens(rowKey, out)
+  local _, _, spellId, itemId = string.find(tostring(rowKey or ""), "^(%d*)%.(%d*)$")
+  if spellId and spellId ~= "" then table.insert(out, "s" .. spellId) end
+  if itemId and itemId ~= "" then table.insert(out, "i" .. itemId) end
+end
+
+local function RecipeEntryHasRows(entry)
+  return type(entry) == "table" and type(entry.rows) == "table" and next(entry.rows) ~= nil
+end
+
+-- Flat list of "s<spellId>"/"i<itemId>" tokens for a stored profession entry.
+function LeafVE:GetKnownRecipeTokensForEntry(entry)
   local tokens = {}
-  if not self:HasRecipeLinkAPI() or not skillLineID or not bits or bits == "" then
-    return tokens
-  end
-  local decoded = C_TradeSkillUI.GetTradeSkillListRecipes(skillLineID, bits)
-  if type(decoded) ~= "table" then return tokens end
-  for i = 1, table.getn(decoded) do
-    local row = decoded[i]
-    if type(row) == "table" and row.isKnown and tonumber(row.spellID) then
-      table.insert(tokens, "s" .. tostring(row.spellID))
-    end
+  if not RecipeEntryHasRows(entry) then return tokens end
+  for rowKey in pairs(entry.rows) do
+    RecipeRowTokens(rowKey, tokens)
   end
   return tokens
 end
 
-function LeafVE:StoreRecipeKnowledgeLink(playerName, parsed, updatedAt)
+-- Merges `rows` (rowKey -> true) into playerName's entry for `profession`.
+-- A newer updatedAt replaces the stored rows; an equal one unions (later
+-- chunks of the same broadcast, or a re-scan); an older one is ignored.
+-- `union` forces a merge regardless (local scans: recipes are never unlearned,
+-- and collapsed headers/filters can hide rows from a single scan).
+function LeafVE:StoreRecipeKnowledgeRows(playerName, profession, rows, cur, max, updatedAt, union)
   playerName = ShortName(playerName)
-  if not playerName or type(parsed) ~= "table" or not parsed.profession or parsed.profession == "" then
+  if not playerName or not profession or profession == "" or type(rows) ~= "table" then
     return false
   end
   EnsureDB()
@@ -27339,34 +27345,52 @@ function LeafVE:StoreRecipeKnowledgeLink(playerName, parsed, updatedAt)
     bucket.professions = {}
   end
 
-  local existing = bucket.professions[parsed.profession]
-  if type(existing) == "table" and (tonumber(existing.updatedAt) or 0) >= updatedAt then
+  local existing = bucket.professions[profession]
+  if type(existing) ~= "table" or type(existing.rows) ~= "table" then
+    existing = nil -- includes pre-19.3.3 bitfield entries
+  end
+  local existingAt = existing and (tonumber(existing.updatedAt) or 0) or 0
+  if existing and not union and updatedAt < existingAt then
     return false
   end
 
-  bucket.professions[parsed.profession] = {
-    profession = parsed.profession,
-    skillLineID = parsed.skillLineID,
-    bits = parsed.bits,
-    cur = parsed.cur,
-    max = parsed.max,
-    updatedAt = updatedAt,
-  }
-  bucket.updatedAt = math.max(tonumber(bucket.updatedAt) or 0, updatedAt)
-  self.recipeKnowledgeVersion = (self.recipeKnowledgeVersion or 0) + 1
-  return true
+  local target
+  if existing and (union or updatedAt == existingAt) then
+    target = existing
+  else
+    target = { profession = profession, rows = {} }
+    bucket.professions[profession] = target
+  end
+
+  local changed = (target ~= existing)
+  for rowKey in pairs(rows) do
+    if not target.rows[rowKey] then
+      target.rows[rowKey] = true
+      changed = true
+    end
+  end
+  target.profession = profession
+  target.cur = tonumber(cur) or target.cur or 0
+  target.max = tonumber(max) or target.max or 0
+  target.updatedAt = math.max(existingAt, updatedAt)
+  bucket.updatedAt = math.max(tonumber(bucket.updatedAt) or 0, target.updatedAt)
+
+  if changed then
+    self.recipeKnowledgeVersion = (self.recipeKnowledgeVersion or 0) + 1
+  end
+  return changed
 end
 
 -- Builds token -> {playerName, ...} for every crafter with known-recipe data
--- for `profession`, decoding each stored link once. Cheap to rebuild per
--- profession selection; callers should cache it against recipeKnowledgeVersion.
+-- for `profession`. Cheap to rebuild per profession selection; callers should
+-- cache it against recipeKnowledgeVersion.
 function LeafVE:BuildRecipeKnowledgeIndex(profession)
   EnsureDB()
   local index = {}
   for key, bucket in pairs(LeafVE_GlobalDB.recipeKnowledge or {}) do
     local entry = type(bucket) == "table" and type(bucket.professions) == "table" and bucket.professions[profession]
-    if type(entry) == "table" and entry.bits and entry.skillLineID then
-      local tokens = self:GetKnownRecipeTokensForLink(entry.skillLineID, entry.bits)
+    if RecipeEntryHasRows(entry) then
+      local tokens = self:GetKnownRecipeTokensForEntry(entry)
       for i = 1, table.getn(tokens) do
         local token = tokens[i]
         index[token] = index[token] or {}
@@ -27387,7 +27411,7 @@ function LeafVE:GetPlayerRecipeKnowledgeBucket(playerName)
   return LeafVE_GlobalDB.recipeKnowledge and LeafVE_GlobalDB.recipeKnowledge[Lower(playerName)]
 end
 
--- Professions `playerName` has any ClassicAPI-detected recipe knowledge in
+-- Professions `playerName` has any auto-detected recipe knowledge in
 -- (see the Recipe Browser auto-detection above) -- used to scope Live
 -- Orders down to what this player can actually make, rather than every
 -- open request in the guild.
@@ -27398,7 +27422,7 @@ function LeafVE:GetKnownWorkOrderProfessionsForPlayer(playerName)
     return professions
   end
   for profession, entry in pairs(bucket.professions) do
-    if type(entry) == "table" and entry.bits and entry.skillLineID then
+    if RecipeEntryHasRows(entry) then
       table.insert(professions, profession)
     end
   end
@@ -27407,18 +27431,16 @@ function LeafVE:GetKnownWorkOrderProfessionsForPlayer(playerName)
 end
 
 -- Set (token -> true) of "s<spellId>"/"i<itemId>" tokens `playerName` knows
--- for `profession`, decoded from their stored trade-link. Same token shape
--- GetWorkOrderCrafterRecipeToken produces, so it matches work order records
--- directly (SubmitWorkOrder stores recipe.itemId/spellId on the order).
+-- for `profession`. Same token shape GetWorkOrderCrafterRecipeToken produces,
+-- so it matches work order records directly (SubmitWorkOrder stores
+-- recipe.itemId/spellId on the order).
 function LeafVE:GetKnownRecipeTokenSetForPlayerProfession(playerName, profession)
   local tokenSet = {}
   local bucket = self:GetPlayerRecipeKnowledgeBucket(playerName)
   local entry = bucket and type(bucket.professions) == "table" and bucket.professions[profession]
-  if type(entry) == "table" and entry.bits and entry.skillLineID then
-    local tokens = self:GetKnownRecipeTokensForLink(entry.skillLineID, entry.bits)
-    for i = 1, table.getn(tokens) do
-      tokenSet[tokens[i]] = true
-    end
+  local tokens = self:GetKnownRecipeTokensForEntry(entry)
+  for i = 1, table.getn(tokens) do
+    tokenSet[tokens[i]] = true
   end
   return tokenSet
 end
@@ -27430,18 +27452,45 @@ function LeafVE:RefreshRecipeBrowserViews()
   end
 end
 
-function LeafVE:BroadcastRecipeLink(parsed, updatedAt)
-  if not InGuild() or type(parsed) ~= "table" or not parsed.skillLineID then return end
-  local payload = table.concat({
-    tostring(tonumber(updatedAt) or Now()),
-    tostring(parsed.skillLineID),
-    tostring(parsed.cur or 0),
-    tostring(parsed.max or 0),
-    EncodeTalentField(parsed.linkerName or ""),
-    EncodeTalentField(parsed.profession or ""),
-    EncodeTalentField(parsed.bits or ""),
-  }, SEP)
-  SendAddonMessage("LeafVE", "RECIPELINK:" .. payload, "GUILD")
+-- RECIPES2:<updatedAt>SEP<part>/<total>SEP<profession>SEP<cur>SEP<max>SEP<row>,<row>,...
+-- Rows are "<spellId>.<itemId>". Chunked to stay under the 255-byte limit;
+-- each chunk is self-contained, so a lost chunk only loses its own rows.
+function LeafVE:BroadcastRecipeRows(profession, entry)
+  if not InGuild() or not RecipeEntryHasRows(entry) then return end
+  local keys = {}
+  for rowKey in pairs(entry.rows) do
+    table.insert(keys, rowKey)
+  end
+  table.sort(keys)
+
+  local MAX_ROWS_PAYLOAD = 170
+  local chunks = {}
+  local current = ""
+  for i = 1, table.getn(keys) do
+    local rowKey = keys[i]
+    if current == "" then
+      current = rowKey
+    elseif string.len(current) + 1 + string.len(rowKey) <= MAX_ROWS_PAYLOAD then
+      current = current .. "," .. rowKey
+    else
+      table.insert(chunks, current)
+      current = rowKey
+    end
+  end
+  if current ~= "" then
+    table.insert(chunks, current)
+  end
+
+  local total = table.getn(chunks)
+  local updatedAt = tostring(tonumber(entry.updatedAt) or Now())
+  local profField = EncodeTalentField(profession)
+  local cur = tostring(tonumber(entry.cur) or 0)
+  local max = tostring(tonumber(entry.max) or 0)
+  for i = 1, total do
+    SendAddonMessage("LeafVE", "RECIPES2:" .. table.concat({
+      updatedAt, i .. "/" .. total, profField, cur, max, chunks[i],
+    }, SEP), "GUILD")
+  end
 end
 
 function LeafVE:BroadcastMyRecipeLinks(force)
@@ -27462,16 +27511,7 @@ function LeafVE:BroadcastMyRecipeLinks(force)
 
   self.lastRecipeLinkBroadcastAt = now
   for profession, entry in pairs(bucket.professions) do
-    if type(entry) == "table" and entry.bits and entry.skillLineID then
-      self:BroadcastRecipeLink({
-        skillLineID = entry.skillLineID,
-        cur = entry.cur,
-        max = entry.max,
-        linkerName = me,
-        profession = profession,
-        bits = entry.bits,
-      }, entry.updatedAt)
-    end
+    self:BroadcastRecipeRows(profession, entry)
   end
 end
 
@@ -27485,56 +27525,105 @@ function LeafVE:RequestRecipeLinkSync(force)
   SendAddonMessage("LeafVE", force and "RECIPELINKREQ_FORCE" or "RECIPELINKREQ", "GUILD")
 end
 
-function LeafVE:HandleIncomingRecipeLink(payload, sender)
+function LeafVE:HandleIncomingRecipeRows(payload, sender)
   local fields = SplitByLiteralSep(payload, SEP)
-  if table.getn(fields) < 7 then return end
-
-  local updatedAt = tonumber(fields[1]) or 0
-  local skillLineID = tonumber(fields[2])
-  local cur = tonumber(fields[3]) or 0
-  local max = tonumber(fields[4]) or 0
-  local linkerName = ShortName(DecodeTalentField(fields[5] or ""))
-  local profession = CanonicalWorkOrderProfession(DecodeTalentField(fields[6] or "")) or DecodeTalentField(fields[6] or "")
-  local bits = DecodeTalentField(fields[7] or "")
+  if table.getn(fields) < 6 then return end
 
   local senderName = ShortName(sender)
-  if not linkerName or not skillLineID or bits == "" or updatedAt < 1 then return end
-  if senderName and Lower(senderName) ~= Lower(linkerName) then return end
-  if not profession or profession == "" then return end
+  local me = ShortName(UnitName("player"))
+  if not senderName or (me and Lower(senderName) == Lower(me)) then return end
 
-  local stored = self:StoreRecipeKnowledgeLink(linkerName, {
-    skillLineID = skillLineID,
-    cur = cur,
-    max = max,
-    linkerName = linkerName,
-    profession = profession,
-    bits = bits,
-  }, updatedAt)
-  if stored then
+  local updatedAt = tonumber(fields[1]) or 0
+  local rawProf = DecodeTalentField(fields[3] or "")
+  local profession = CanonicalWorkOrderProfession(rawProf) or rawProf
+  if updatedAt < 1 or not profession or profession == "" then return end
+
+  local rows = {}
+  local any = false
+  local list = fields[6] or ""
+  local startPos = 1
+  while startPos <= string.len(list) do
+    local commaPos = string.find(list, ",", startPos, true)
+    local rowKey = commaPos and string.sub(list, startPos, commaPos - 1) or string.sub(list, startPos)
+    local _, _, s, it = string.find(rowKey, "^(%d*)%.(%d*)$")
+    if s and (s ~= "" or it ~= "") then
+      rows[rowKey] = true
+      any = true
+    end
+    if not commaPos then break end
+    startPos = commaPos + 1
+  end
+  if not any then return end
+
+  if self:StoreRecipeKnowledgeRows(senderName, profession, rows, fields[4], fields[5], updatedAt, false) then
     self:RefreshRecipeBrowserViews()
   end
 end
 
--- Captures the local player's own known-recipe link the moment their
--- TradeSkill (isCraft=false) or Craft (isCraft=true) window opens, stores it,
--- and broadcasts it guild-wide.
+-- Reads every recipe row of the local player's own open TradeSkill
+-- (isCraft=false) or Craft (isCraft=true) window, stores it, and broadcasts
+-- it guild-wide. Skips windows showing someone else's linked profession.
 function LeafVE:CaptureOwnRecipeLink(isCraft)
   if not self:HasRecipeLinkAPI() then return end
-  local link = isCraft and C_TradeSkillUI.GetCraftListLink() or C_TradeSkillUI.GetTradeSkillListLink()
-  if not link or link == "" then return end
 
-  local parsed = self:ParseTradeSkillLink(link)
-  if not parsed or not parsed.profession or parsed.profession == "" then return end
+  local profName, cur, max, numRows
+  if isCraft then
+    if type(IsCraftLinked) == "function" and IsCraftLinked() then return end
+    if type(GetCraftDisplaySkillLine) ~= "function" or type(GetNumCrafts) ~= "function" then return end
+    profName, cur, max = GetCraftDisplaySkillLine()
+    numRows = GetNumCrafts() or 0
+  else
+    if type(IsTradeSkillLinked) == "function" and IsTradeSkillLinked() then return end
+    profName, cur, max = GetTradeSkillLine()
+    numRows = GetNumTradeSkills() or 0
+  end
+  local profession = CanonicalWorkOrderProfession(profName)
+  if not profession or numRows < 1 then return end
+
+  local rows = {}
+  local any = false
+  for i = 1, numRows do
+    local rowType, spellLink, itemLink
+    if isCraft then
+      local _, _, t = GetCraftInfo(i)
+      rowType = t
+      spellLink = GetCraftItemLink(i) -- enchant:<spellId> for Enchanting
+    else
+      local _, t = GetTradeSkillInfo(i)
+      rowType = t
+      spellLink = GetTradeSkillRecipeLink(i)
+      itemLink = GetTradeSkillItemLink(i)
+    end
+    if rowType ~= "header" then
+      local spellId, itemId
+      if spellLink then
+        local _, _, s = string.find(spellLink, "enchant:(%d+)")
+        spellId = s
+        if not spellId then
+          local _, _, it = string.find(spellLink, "item:(%d+)")
+          itemId = it
+        end
+      end
+      if itemLink then
+        local _, _, it = string.find(itemLink, "item:(%d+)")
+        itemId = it or itemId
+      end
+      local rowKey = RecipeRowKey(spellId, itemId)
+      if rowKey then
+        rows[rowKey] = true
+        any = true
+      end
+    end
+  end
+  if not any then return end
 
   local me = ShortName(UnitName("player"))
-  if not me or not parsed.linkerName or Lower(parsed.linkerName) ~= Lower(me) then return end
-
-  local updatedAt = Now()
-  local stored = self:StoreRecipeKnowledgeLink(me, parsed, updatedAt)
-  if stored then
+  if not me then return end
+  if self:StoreRecipeKnowledgeRows(me, profession, rows, cur, max, Now(), true) then
     self:RefreshRecipeBrowserViews()
+    local bucket = self:GetPlayerRecipeKnowledgeBucket(me)
+    self:BroadcastRecipeRows(profession, bucket and bucket.professions and bucket.professions[profession])
   end
-  self:BroadcastRecipeLink(parsed, updatedAt)
 end
 
 -- TradeSkillFrame/CraftFrame are lazy-loaded (Blizzard_TradeSkillUI /
